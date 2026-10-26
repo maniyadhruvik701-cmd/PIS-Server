@@ -636,18 +636,43 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 if (targetField === 'finalDate' && e.target.value) {
-                    const selectedDate = e.target.value;
-                    let count = 0;
-                    tableData.forEach(r => {
-                        if (r !== data && r.finalDate === selectedDate) {
-                            count++;
-                        }
-                    });
+                    const currentFitting = (data.fittingName || (row.querySelector('[data-field="fittingName"]') ? row.querySelector('[data-field="fittingName"]').value : '') || '').toString().trim().toLowerCase();
+                    if (currentFitting === 'chacha') {
+                        const selectedDate = e.target.value;
+                        let count = 0;
+                        tableData.forEach(r => {
+                            const rFitting = (r.fittingName || '').toString().trim().toLowerCase();
+                            if (r !== data && r.finalDate === selectedDate && rFitting === 'chacha') {
+                                count++;
+                            }
+                        });
 
-                    if (count >= 9) {
-                        alert("Slot is full! You cannot add more than 9 orders for this final date.");
-                        e.target.value = data[targetField] || ''; // Revert to previous value
-                        return; // Prevent further execution
+                        if (count >= 9) {
+                            alert("Slot is full! You cannot add more than 9 orders for Chacha for this final date.");
+                            e.target.value = data[targetField] || ''; // Revert to previous value
+                            if (e.target.adjustWidth) e.target.adjustWidth();
+                            return; // Prevent further execution
+                        }
+                    }
+                }
+
+                if (targetField === 'fittingName' && newValue && newValue.toString().trim().toLowerCase() === 'chacha') {
+                    const rowFinalDate = data.finalDate || (row.querySelector('[data-field="finalDate"]') ? row.querySelector('[data-field="finalDate"]').value : '');
+                    if (rowFinalDate) {
+                        let count = 0;
+                        tableData.forEach(r => {
+                            const rFitting = (r.fittingName || '').toString().trim().toLowerCase();
+                            if (r !== data && r.finalDate === rowFinalDate && rFitting === 'chacha') {
+                                count++;
+                            }
+                        });
+
+                        if (count >= 9) {
+                            alert("Slot is full! Chacha already has 9 orders for this final date.");
+                            e.target.value = oldValue || ''; // Revert to previous value
+                            data[targetField] = oldValue;
+                            return; // Prevent further execution
+                        }
                     }
                 }
 
