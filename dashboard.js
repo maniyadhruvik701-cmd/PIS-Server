@@ -204,6 +204,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let isInitialCloudSyncDone = false;
     let pendingCloudSnapshot = null;
     let pendingOfflineRows = [];
+    let suppressAutoPicker = false;
+    const DATE_FIELDS = new Set(['date', 'orderDate', 'confirmationDate', 'finalDate', 'receiveDate', 'shipDate']);
 
     function generateRowId() {
         return 'row_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
@@ -237,6 +239,116 @@ document.addEventListener('DOMContentLoaded', () => {
         renderTable();
     }
 
+    function syncRowDomInputs(tr, rowObj, skipEl) {
+        if (!tr || !rowObj) return;
+        tr._rowRef = rowObj;
+        if (rowObj.id) tr.dataset.rowId = rowObj.id;
+
+        tr.querySelectorAll('input, select').forEach(el => {
+            if (el === skipEl) return;
+            const field = el.getAttribute('data-field');
+            if (!field) return;
+            const rawVal = rowObj[field] !== undefined ? rowObj[field] : (field === 'pcs' ? 1 : '');
+            if (DATE_FIELDS.has(field)) {
+                const displayVal = el.type === 'date' ? (rawVal || '') : formatDateForDisplay(rawVal || '');
+                if (el.value !== displayVal) {
+                    el.value = displayVal;
+                    if (el.adjustWidth) el.adjustWidth();
+                }
+            } else {
+                const strVal = rawVal !== undefined && rawVal !== null ? String(rawVal) : '';
+                if (el.value !== strVal) {
+                    el.value = strVal;
+                    if (el.adjustWidth) el.adjustWidth();
+                }
+            }
+        });
+
+        const userCell = tr.querySelector('.row-user-name');
+        if (userCell && userCell.textContent !== (rowObj.updatedBy || '')) {
+            userCell.textContent = rowObj.updatedBy || '';
+        }
+    }
+
+    function handleCloudDataUpdate(cloudList) {
+        if (activeCloudWrites > 0) {
+            pendingCloudSnapshot = cloudList;
+            return;
+        }
+
+        const activeEl = document.activeElement;
+        const isUserInteracting = activeEl && activeEl.closest('#dataTable');
+        if (!isUserInteracting) {
+            applyCloudSnapshot(cloudList);
+            console.log("☁️ Data Synced from Cloud");
+            return;
+        }
+
+        const activeTr = activeEl.closest('tr');
+        const activeRowObj = activeTr ? activeTr._rowRef : null;
+        const activeRowId = activeRowObj ? activeRowObj.id : null;
+        const activeField = activeEl.getAttribute('data-field');
+
+        // Fast DOM patch when row count and IDs match (edits on another device show instantly)
+        const rowsAligned = cloudList.length === tableData.length &&
+            tableData.every((r, i) => !r.id || !cloudList[i].id || r.id === cloudList[i].id);
+        if (rowsAligned) {
+            for (let i = 0; i < cloudList.length; i++) {
+                const incoming = cleanRowForStorage(cloudList[i]);
+                if (tableData[i] === activeRowObj && activeField) {
+                    const unsavedVal = (DATE_FIELDS.has(activeField) && activeEl.type === 'text')
+                        ? (tableData[i][activeField] || '')
+                        : activeEl.value;
+                    const preserved = (unsavedVal !== (tableData[i][activeField] || '')) ? unsavedVal : undefined;
+                    // Replace keys cleanly while preserving object reference
+                    Object.keys(tableData[i]).forEach(k => { if (!(k in incoming)) delete tableData[i][k]; });
+                    Object.assign(tableData[i], incoming);
+                    if (preserved !== undefined) tableData[i][activeField] = preserved;
+                } else {
+                    Object.keys(tableData[i]).forEach(k => { if (!(k in incoming)) delete tableData[i][k]; });
+                    Object.assign(tableData[i], incoming);
+                }
+            }
+            localStorage.setItem(DATA_KEY, JSON.stringify(tableData.map(cleanRowForStorage)));
+            if (tableBody) {
+                tableBody.querySelectorAll('tr').forEach(tr => {
+                    const ref = tr._rowRef;
+                    if (ref) syncRowDomInputs(tr, ref, activeEl);
+                });
+            }
+            pendingCloudSnapshot = null;
+            console.log("☁️ Live Patched from Cloud");
+            return;
+        }
+
+        // Row added/deleted on another device: if user isn't mid-edit (not dirty), re-render & restore focus immediately
+        let isDirty = false;
+        if (activeRowObj && activeField) {
+            if (DATE_FIELDS.has(activeField)) {
+                isDirty = (activeEl.type === 'date' && activeEl.value !== (activeRowObj[activeField] || ''));
+            } else {
+                isDirty = (activeEl.value !== String(activeRowObj[activeField] ?? (activeField === 'pcs' ? 1 : '')));
+            }
+        }
+
+        if (!isDirty && activeRowId && activeField) {
+            applyCloudSnapshot(cloudList);
+            if (tableBody) {
+                const targetTr = Array.from(tableBody.querySelectorAll('tr')).find(tr => tr.dataset.rowId === activeRowId);
+                const targetEl = targetTr ? targetTr.querySelector(`[data-field="${activeField}"]`) : null;
+                if (targetEl) {
+                    suppressAutoPicker = true;
+                    targetEl.focus();
+                    setTimeout(() => { suppressAutoPicker = false; }, 50);
+                }
+            }
+            console.log("☁️ Live Synced (Focus Preserved)");
+            return;
+        }
+
+        pendingCloudSnapshot = cloudList;
+    }
+
     // Hardcoded Configuration (Auto-Sync)
     const firebaseConfig = {
         apiKey: "AIzaSyBryHZVts2tNd3PY1inZI5olVOJz0sd3XM",
@@ -260,127 +372,131 @@ document.addEventListener('DOMContentLoaded', () => {
                 firebase.initializeApp(config);
             }
 
-            // Authenticate Anonymously first
+            // Reuse existing Auth session immediately if available, else sign in anonymously
             const auth = firebase.auth();
-            auth.signInAnonymously()
-                .then(() => {
-                    // Signed in..
-                    const database = firebase.database();
+            let listenersStarted = false;
 
-                    // Reference to Global Data
-                    dbRef = database.ref('pis_global_data');
+            const startCloudListeners = () => {
+                if (listenersStarted) return;
+                listenersStarted = true;
 
-                    updateFirebaseStatus('connected');
-                    isFirebaseConnected = true;
+                const database = firebase.database();
 
-                    // --- Global Data Listener ---
-                    dbRef.on('value', (snapshot) => {
-                        const rawData = snapshot.val();
-                        const data = normalizeCloudArray(rawData);
+                // Reference to Global Data
+                dbRef = database.ref('pis_global_data');
 
-                        // On initial connect, flush any rows created locally while auth was connecting
-                        if (!isInitialCloudSyncDone) {
-                            isInitialCloudSyncDone = true;
-                            if (pendingOfflineRows.length > 0) {
-                                const rowsToPush = pendingOfflineRows.splice(0);
-                                dbRef.transaction((currentData) => {
-                                    const list = normalizeCloudArray(currentData);
-                                    rowsToPush.forEach(r => {
-                                        if (!list.some(existing => existing.id && existing.id === r.id)) {
-                                            list.push(cleanRowForStorage(r));
-                                        }
-                                    });
-                                    return list;
-                                }, (error, committed, txSnap) => {
-                                    if (committed && txSnap) {
-                                        applyCloudSnapshot(normalizeCloudArray(txSnap.val()));
+                updateFirebaseStatus('connected');
+                isFirebaseConnected = true;
+
+                // --- Global Data Listener ---
+                dbRef.on('value', (snapshot) => {
+                    const rawData = snapshot.val();
+                    const data = normalizeCloudArray(rawData);
+
+                    // On initial connect, flush any rows created locally while auth was connecting
+                    if (!isInitialCloudSyncDone) {
+                        isInitialCloudSyncDone = true;
+                        if (pendingOfflineRows.length > 0) {
+                            const rowsToPush = pendingOfflineRows.splice(0);
+                            dbRef.transaction((currentData) => {
+                                const list = normalizeCloudArray(currentData);
+                                rowsToPush.forEach(r => {
+                                    if (!list.some(existing => existing.id && existing.id === r.id)) {
+                                        list.push(cleanRowForStorage(r));
                                     }
-                                }, false).catch(err => console.error("Offline Sync Error:", err));
-                                return;
-                            }
-                        }
-
-                        // Only overwrite if we got valid non-empty data (prevents accidental "Delete All" if DB glitches)
-                        if (data.length > 0) {
-                            const cleanCurrent = tableData.map(cleanRowForStorage);
-                            if (JSON.stringify(data) !== JSON.stringify(cleanCurrent)) {
-                                const activeEl = document.activeElement;
-                                const isUserInteracting = activeEl && activeEl.closest('#dataTable');
-
-                                // If user is actively typing or a cloud write is in flight, defer replacing tableData
-                                // until done so active row references and local edits stay intact.
-                                if (isUserInteracting || activeCloudWrites > 0) {
-                                    pendingCloudSnapshot = data;
-                                } else {
-                                    applyCloudSnapshot(data);
-                                    console.log("☁️ Data Synced from Cloud");
+                                });
+                                return list;
+                            }, (error, committed, txSnap) => {
+                                if (committed && txSnap) {
+                                    applyCloudSnapshot(normalizeCloudArray(txSnap.val()));
                                 }
-                            }
+                            }, false).catch(err => console.error("Offline Sync Error:", err));
+                            return;
                         }
-                    });
+                    }
 
-
-
-                    // --- Platforms Listener ---
-                    database.ref('pis_platforms').on('value', (snapshot) => {
-                        const data = snapshot.val();
-                        if (data && Array.isArray(data)) {
-                            if (JSON.stringify(data) !== JSON.stringify(platformOptions)) {
-                                platformOptions = data;
-                                localStorage.setItem('pis_platforms', JSON.stringify(platformOptions));
-                                renderTable();
-                                console.log("☁️ Platforms Synced from Cloud");
-                            }
+                    // Only overwrite if we got valid non-empty data (prevents accidental "Delete All" if DB glitches)
+                    if (data.length > 0) {
+                        const cleanCurrent = tableData.map(cleanRowForStorage);
+                        if (JSON.stringify(data) !== JSON.stringify(cleanCurrent)) {
+                            handleCloudDataUpdate(data);
                         }
-                    });
-
-                    // --- Fittings Listener ---
-                    database.ref('pis_fittings').on('value', (snapshot) => {
-                        const data = snapshot.val();
-                        if (data && Array.isArray(data)) {
-                            if (JSON.stringify(data) !== JSON.stringify(fittingOptions)) {
-                                fittingOptions = data;
-                                localStorage.setItem('pis_fittings', JSON.stringify(fittingOptions));
-                                populateReportFilters();
-                                renderTable();
-                                console.log("☁️ Fittings Synced from Cloud");
-                            }
-                        }
-                    });
-
-                    // --- Fitting Details Listener ---
-                    database.ref('pis_fitting_details').on('value', (snapshot) => {
-                        const data = snapshot.val();
-                        if (data && Array.isArray(data)) {
-                            if (JSON.stringify(data) !== JSON.stringify(fittingDetailOptions)) {
-                                fittingDetailOptions = data;
-                                localStorage.setItem('pis_fitting_details', JSON.stringify(fittingDetailOptions));
-                                renderTable();
-                                console.log("☁️ Fitting Details Synced from Cloud");
-                            }
-                        }
-                    });
-
-                    // --- User Permissions Listener ---
-                    database.ref('user_permissions').on('value', (snapshot) => {
-                        const data = snapshot.val();
-                        if (data) {
-                            userPermissions = data;
-                            localStorage.setItem('pis_cached_permissions', JSON.stringify(data));
-                            // Update UI layout immediately when permissions change
-                            applyRoleAccess();
-
-                            if (document.getElementById('permissionsSection').style.display !== 'none') {
-                                renderPermissionsTable();
-                            }
-                        }
-                    });
-                })
-                .catch((error) => {
-                    console.error("Auth Error:", error);
-                    updateFirebaseStatus('error');
-                    alert("Authentication Failed. Check console.");
+                    }
                 });
+
+
+
+                // --- Platforms Listener ---
+                database.ref('pis_platforms').on('value', (snapshot) => {
+                    const data = snapshot.val();
+                    if (data && Array.isArray(data)) {
+                        if (JSON.stringify(data) !== JSON.stringify(platformOptions)) {
+                            platformOptions = data;
+                            localStorage.setItem('pis_platforms', JSON.stringify(platformOptions));
+                            renderTable();
+                            console.log("☁️ Platforms Synced from Cloud");
+                        }
+                    }
+                });
+
+                // --- Fittings Listener ---
+                database.ref('pis_fittings').on('value', (snapshot) => {
+                    const data = snapshot.val();
+                    if (data && Array.isArray(data)) {
+                        if (JSON.stringify(data) !== JSON.stringify(fittingOptions)) {
+                            fittingOptions = data;
+                            localStorage.setItem('pis_fittings', JSON.stringify(fittingOptions));
+                            populateReportFilters();
+                            renderTable();
+                            console.log("☁️ Fittings Synced from Cloud");
+                        }
+                    }
+                });
+
+                // --- Fitting Details Listener ---
+                database.ref('pis_fitting_details').on('value', (snapshot) => {
+                    const data = snapshot.val();
+                    if (data && Array.isArray(data)) {
+                        if (JSON.stringify(data) !== JSON.stringify(fittingDetailOptions)) {
+                            fittingDetailOptions = data;
+                            localStorage.setItem('pis_fitting_details', JSON.stringify(fittingDetailOptions));
+                            renderTable();
+                            console.log("☁️ Fitting Details Synced from Cloud");
+                        }
+                    }
+                });
+
+                // --- User Permissions Listener ---
+                database.ref('user_permissions').on('value', (snapshot) => {
+                    const data = snapshot.val();
+                    if (data) {
+                        userPermissions = data;
+                        localStorage.setItem('pis_cached_permissions', JSON.stringify(data));
+                        // Update UI layout immediately when permissions change
+                        applyRoleAccess();
+
+                        if (document.getElementById('permissionsSection').style.display !== 'none') {
+                            renderPermissionsTable();
+                        }
+                    }
+                });
+            };
+
+            if (auth.currentUser) {
+                startCloudListeners();
+            } else {
+                auth.onAuthStateChanged((user) => {
+                    if (user) {
+                        startCloudListeners();
+                    } else {
+                        auth.signInAnonymously().catch((error) => {
+                            console.error("Auth Error:", error);
+                            updateFirebaseStatus('error');
+                            alert("Authentication Failed. Check console.");
+                        });
+                    }
+                });
+            }
 
         } catch (error) {
             console.error("Firebase Error:", error);
@@ -491,7 +607,23 @@ document.addEventListener('DOMContentLoaded', () => {
         const localIdx = tableData.indexOf(rowObj);
         saveLocalOnly();
 
-        if (isFirebaseConnected && dbRef) {
+        if (!isFirebaseConnected || !dbRef) return;
+
+        const applyUpdateToRow = (row) => {
+            const targetRow = cleanRowForStorage(row);
+            if (!targetRow.id) {
+                targetRow.id = rowObj.id || generateRowId();
+            }
+            targetRow[field] = newValue;
+            targetRow.updatedBy = updatedBy;
+            if (historyEntry) {
+                if (!Array.isArray(targetRow.history)) targetRow.history = [];
+                targetRow.history.push(historyEntry);
+            }
+            return targetRow;
+        };
+
+        const runRootFallbackTransaction = () => {
             activeCloudWrites++;
             dbRef.transaction((currentData) => {
                 if (!currentData) return; // Abort safely instead of overwriting/deleting
@@ -501,17 +633,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Row no longer exists on server; abort safely without overwriting DB
                     return;
                 }
-                const targetRow = cleanRowForStorage(list[targetIdx]);
-                if (!targetRow.id) {
-                    targetRow.id = rowObj.id || generateRowId();
-                }
-                targetRow[field] = newValue;
-                targetRow.updatedBy = updatedBy;
-                if (historyEntry) {
-                    if (!Array.isArray(targetRow.history)) targetRow.history = [];
-                    targetRow.history.push(historyEntry);
-                }
-                list[targetIdx] = targetRow;
+                list[targetIdx] = applyUpdateToRow(list[targetIdx]);
                 return list;
             }, (error, committed, snapshot) => {
                 activeCloudWrites = Math.max(0, activeCloudWrites - 1);
@@ -520,19 +642,69 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 if (committed && snapshot && snapshot.val() && activeCloudWrites === 0) {
-                    const activeEl = document.activeElement;
-                    const isUserInteracting = activeEl && activeEl.closest('#dataTable');
-                    const cloudList = normalizeCloudArray(snapshot.val());
-                    if (isUserInteracting) {
-                        pendingCloudSnapshot = cloudList;
-                    } else {
-                        applyCloudSnapshot(cloudList);
-                    }
+                    handleCloudDataUpdate(normalizeCloudArray(snapshot.val()));
                 }
             }, false).catch(err => {
                 activeCloudWrites = Math.max(0, activeCloudWrites - 1);
                 console.error("Cloud Save Error:", err);
             });
+        };
+
+        // Fast single-row path: transfers and locks only ONE row instead of the full array
+        if (localIdx > -1) {
+            let needsFallback = false;
+            activeCloudWrites++;
+            dbRef.child(localIdx).transaction((serverRow) => {
+                needsFallback = false;
+                if (!serverRow || typeof serverRow !== 'object') {
+                    needsFallback = true;
+                    return; // Abort so we don't create a sparse index gap
+                }
+                if (rowObj.id && serverRow.id && serverRow.id !== rowObj.id) {
+                    needsFallback = true;
+                    return; // Index shifted on server; fall back to ID lookup
+                }
+                if (!rowObj.id) {
+                    const sameOrder = (field === 'orderNo')
+                        ? (serverRow.orderNo || '') === oldValue
+                        : (serverRow.orderNo || '') === (rowObj.orderNo || '');
+                    const sameDate = (field === 'orderDate')
+                        ? (serverRow.orderDate || '') === oldValue
+                        : (serverRow.orderDate || '') === (rowObj.orderDate || '');
+                    if (!sameOrder || !sameDate) {
+                        needsFallback = true;
+                        return;
+                    }
+                }
+                return applyUpdateToRow(serverRow);
+            }, (error, committed, snapshot) => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                if (error) {
+                    console.error("Fast Row Save Error:", error);
+                    runRootFallbackTransaction();
+                    return;
+                }
+                if (needsFallback || !committed) {
+                    runRootFallbackTransaction();
+                    return;
+                }
+                if (snapshot && snapshot.val()) {
+                    const savedRow = snapshot.val();
+                    if (savedRow.id && !rowObj.id) {
+                        rowObj.id = savedRow.id;
+                        saveLocalOnly();
+                    }
+                }
+                if (activeCloudWrites === 0 && pendingCloudSnapshot) {
+                    handleCloudDataUpdate(pendingCloudSnapshot);
+                }
+            }, false).catch(err => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                console.error("Fast Row Save Error:", err);
+                runRootFallbackTransaction();
+            });
+        } else {
+            runRootFallbackTransaction();
         }
     }
 
@@ -690,6 +862,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // If we want the Serial Number to be the ID in the main list, use indexOf.
         // Let's use displayIndex + 1 for now so the list always looks clean 1..N
         const row = document.createElement('tr');
+        row._rowRef = data;
+        if (data.id) row.dataset.rowId = data.id;
 
         row.innerHTML = `
             <td class="row-index">${displayIndex + 1}</td>
@@ -750,9 +924,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.addEventListener('focus', function () {
                     this.type = 'date';
                     this.value = data[field] || '';
-                    if (this.showPicker) {
+                    if (!suppressAutoPicker && this.showPicker) {
                         // Small delay to ensure type change is processed
-                        setTimeout(() => this.showPicker(), 10);
+                        setTimeout(() => {
+                            if (!suppressAutoPicker && document.activeElement === this) {
+                                this.showPicker();
+                            }
+                        }, 10);
                     }
                 });
 
@@ -1188,7 +1366,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const activeEl = document.activeElement;
                 const isUserInteracting = activeEl && activeEl.closest('#dataTable');
                 if (!isUserInteracting && pendingCloudSnapshot && activeCloudWrites === 0) {
-                    applyCloudSnapshot(pendingCloudSnapshot);
+                    handleCloudDataUpdate(pendingCloudSnapshot);
                 }
             }, 80);
         });
