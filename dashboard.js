@@ -462,7 +462,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Fallback for legacy rows that don't have an id yet
         if (fallbackIdx > -1 && fallbackIdx < list.length) {
             const candidate = list[fallbackIdx];
-            if (candidate && !candidate.id) {
+            if (candidate) {
                 const candidateVal = candidate[changedField] || '';
                 const sameOrder = (changedField === 'orderNo')
                     ? candidateVal === oldValue
@@ -477,7 +477,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         // Search nearby / whole list for matching legacy row if indices shifted
         return list.findIndex(r => {
-            if (!r || r.id) return false;
+            if (!r) return false;
             const rFieldVal = r[changedField] || '';
             const sameChanged = rFieldVal === oldValue;
             const sameOrder = (changedField === 'orderNo') || ((r.orderNo || '') === (rowObj.orderNo || ''));
@@ -504,7 +504,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 const targetRow = cleanRowForStorage(list[targetIdx]);
                 if (!targetRow.id) {
                     targetRow.id = rowObj.id || generateRowId();
-                    rowObj.id = targetRow.id;
                 }
                 targetRow[field] = newValue;
                 targetRow.updatedBy = updatedBy;
