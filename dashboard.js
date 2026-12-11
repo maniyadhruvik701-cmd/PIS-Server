@@ -201,6 +201,41 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let dbRef = null;
     let isFirebaseConnected = false;
+    let isInitialCloudSyncDone = false;
+    let pendingCloudSnapshot = null;
+    let pendingOfflineRows = [];
+
+    function generateRowId() {
+        return 'row_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    }
+
+    function normalizeCloudArray(raw) {
+        if (!raw) return [];
+        const arr = Array.isArray(raw)
+            ? raw
+            : Object.keys(raw).sort((a, b) => Number(a) - Number(b)).map(k => raw[k]);
+        return arr.filter(item => item && typeof item === 'object');
+    }
+
+    function cleanRowForStorage(row) {
+        if (!row || typeof row !== 'object') return row;
+        const copy = { ...row };
+        delete copy._originalIdx;
+        delete copy._srNo;
+        return copy;
+    }
+
+    function applyCloudSnapshot(cloudList) {
+        const cleaned = cloudList.map(cleanRowForStorage);
+        tableData.length = 0;
+        cleaned.forEach(item => tableData.push(item));
+        localStorage.setItem(DATA_KEY, JSON.stringify(tableData));
+
+        const totalPages = Math.ceil(tableData.length / ROWS_PER_PAGE) || 1;
+        if (currentPage > totalPages) currentPage = totalPages;
+        pendingCloudSnapshot = null;
+        renderTable();
+    }
 
     // Hardcoded Configuration (Auto-Sync)
     const firebaseConfig = {
@@ -240,42 +275,45 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     // --- Global Data Listener ---
                     dbRef.on('value', (snapshot) => {
-                        const data = snapshot.val();
-                        // Only overwrite if we got valid array and it's not empty (prevents accidental "Delete All" if DB glitches)
-                        if (data && Array.isArray(data) && data.length > 0) {
-                            if (JSON.stringify(data) !== JSON.stringify(tableData)) {
-                                // Important: Check if user is currently typing before refreshing UI
+                        const rawData = snapshot.val();
+                        const data = normalizeCloudArray(rawData);
+
+                        // On initial connect, flush any rows created locally while auth was connecting
+                        if (!isInitialCloudSyncDone) {
+                            isInitialCloudSyncDone = true;
+                            if (pendingOfflineRows.length > 0) {
+                                const rowsToPush = pendingOfflineRows.splice(0);
+                                dbRef.transaction((currentData) => {
+                                    const list = normalizeCloudArray(currentData);
+                                    rowsToPush.forEach(r => {
+                                        if (!list.some(existing => existing.id && existing.id === r.id)) {
+                                            list.push(cleanRowForStorage(r));
+                                        }
+                                    });
+                                    return list;
+                                }, (error, committed, txSnap) => {
+                                    if (committed && txSnap) {
+                                        applyCloudSnapshot(normalizeCloudArray(txSnap.val()));
+                                    }
+                                }, false).catch(err => console.error("Offline Sync Error:", err));
+                                return;
+                            }
+                        }
+
+                        // Only overwrite if we got valid non-empty data (prevents accidental "Delete All" if DB glitches)
+                        if (data.length > 0) {
+                            const cleanCurrent = tableData.map(cleanRowForStorage);
+                            if (JSON.stringify(data) !== JSON.stringify(cleanCurrent)) {
                                 const activeEl = document.activeElement;
                                 const isUserInteracting = activeEl && activeEl.closest('#dataTable');
-                                const isRecentLocalSave = (Date.now() - lastLocalSaveTime) < 3000;
 
-                                // --- CRITICAL FIX: In-place Merge ---
-                                // Instead of tableData = data, we update objects in-place to keep UI row references alive.
-                                // If we replace the array reference, row elements rendered from the old array 
-                                // become disconnected from the new tableData, causing data loss on save.
-
-                                // 1. Update existing objects and add new ones
-                                data.forEach((newRow, i) => {
-                                    if (tableData[i]) {
-                                        Object.assign(tableData[i], newRow);
-                                    } else {
-                                        tableData.push({ ...newRow });
-                                    }
-                                });
-
-                                // 2. Remove extra rows if server has fewer rows
-                                if (tableData.length > data.length) {
-                                    tableData.splice(data.length);
-                                }
-
-                                localStorage.setItem(DATA_KEY, JSON.stringify(tableData));
-
-                                // Only render table from sync if user is NOT actively typing to prevent losing focus/input
-                                if (!isUserInteracting && !isRecentLocalSave) {
-                                    const totalPages = Math.ceil(tableData.length / ROWS_PER_PAGE) || 1;
-                                    if (currentPage > totalPages) currentPage = totalPages;
-                                    renderTable();
-                                    console.log("☁️ Data Synced from Cloud (In-place)");
+                                // If user is actively typing or a cloud write is in flight, defer replacing tableData
+                                // until done so active row references and local edits stay intact.
+                                if (isUserInteracting || activeCloudWrites > 0) {
+                                    pendingCloudSnapshot = data;
+                                } else {
+                                    applyCloudSnapshot(data);
+                                    console.log("☁️ Data Synced from Cloud");
                                 }
                             }
                         }
@@ -400,26 +438,109 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     let lastLocalSaveTime = 0;
+    let activeCloudWrites = 0;
 
-    function saveToLocalStorage(modifiedIndex = -1) {
+    function saveLocalOnly() {
         lastLocalSaveTime = Date.now();
-        // 1. Save Local
-        localStorage.setItem(DATA_KEY, JSON.stringify(tableData));
+        localStorage.setItem(DATA_KEY, JSON.stringify(tableData.map(cleanRowForStorage)));
         localStorage.setItem('pis_current_page', currentPage);
+    }
 
-        // 2. Sync to Cloud (if connected)
+    function saveFullCloudOverwrite() {
+        saveLocalOnly();
         if (isFirebaseConnected && dbRef) {
-            if (modifiedIndex > -1 && tableData[modifiedIndex]) {
-                dbRef.child(modifiedIndex).update(tableData[modifiedIndex]).catch(err => console.error("Cloud Save Error:", err));
-            } else {
-                dbRef.set(tableData).catch(err => console.error("Cloud Save Error:", err));
+            const payload = tableData.map(cleanRowForStorage);
+            dbRef.set(payload).catch(err => console.error("Cloud Save Error:", err));
+        }
+    }
+
+    function findRowIndexInList(list, rowObj, fallbackIdx, changedField, oldValue) {
+        if (rowObj && rowObj.id) {
+            const byId = list.findIndex(r => r && r.id === rowObj.id);
+            if (byId > -1) return byId;
+        }
+        // Fallback for legacy rows that don't have an id yet
+        if (fallbackIdx > -1 && fallbackIdx < list.length) {
+            const candidate = list[fallbackIdx];
+            if (candidate && !candidate.id) {
+                const candidateVal = candidate[changedField] || '';
+                const sameOrder = (changedField === 'orderNo')
+                    ? candidateVal === oldValue
+                    : (candidate.orderNo || '') === (rowObj.orderNo || '');
+                const sameDate = (changedField === 'orderDate')
+                    ? candidateVal === oldValue
+                    : (candidate.orderDate || '') === (rowObj.orderDate || '');
+                if (sameOrder && sameDate) {
+                    return fallbackIdx;
+                }
             }
+        }
+        // Search nearby / whole list for matching legacy row if indices shifted
+        return list.findIndex(r => {
+            if (!r || r.id) return false;
+            const rFieldVal = r[changedField] || '';
+            const sameChanged = rFieldVal === oldValue;
+            const sameOrder = (changedField === 'orderNo') || ((r.orderNo || '') === (rowObj.orderNo || ''));
+            const sameDesign = (changedField === 'designNo') || ((r.designNo || '') === (rowObj.designNo || ''));
+            const sameOrderDate = (changedField === 'orderDate') || ((r.orderDate || '') === (rowObj.orderDate || ''));
+            return sameChanged && sameOrder && sameDesign && sameOrderDate;
+        });
+    }
+
+    function saveRowFieldToCloud(rowObj, field, newValue, oldValue, updatedBy, historyEntry) {
+        const localIdx = tableData.indexOf(rowObj);
+        saveLocalOnly();
+
+        if (isFirebaseConnected && dbRef) {
+            activeCloudWrites++;
+            dbRef.transaction((currentData) => {
+                if (!currentData) return; // Abort safely instead of overwriting/deleting
+                const list = normalizeCloudArray(currentData);
+                const targetIdx = findRowIndexInList(list, rowObj, localIdx, field, oldValue);
+                if (targetIdx === -1) {
+                    // Row no longer exists on server; abort safely without overwriting DB
+                    return;
+                }
+                const targetRow = cleanRowForStorage(list[targetIdx]);
+                if (!targetRow.id) {
+                    targetRow.id = rowObj.id || generateRowId();
+                    rowObj.id = targetRow.id;
+                }
+                targetRow[field] = newValue;
+                targetRow.updatedBy = updatedBy;
+                if (historyEntry) {
+                    if (!Array.isArray(targetRow.history)) targetRow.history = [];
+                    targetRow.history.push(historyEntry);
+                }
+                list[targetIdx] = targetRow;
+                return list;
+            }, (error, committed, snapshot) => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                if (error) {
+                    console.error("Cloud Row Save Error:", error);
+                    return;
+                }
+                if (committed && snapshot && snapshot.val() && activeCloudWrites === 0) {
+                    const activeEl = document.activeElement;
+                    const isUserInteracting = activeEl && activeEl.closest('#dataTable');
+                    const cloudList = normalizeCloudArray(snapshot.val());
+                    if (isUserInteracting) {
+                        pendingCloudSnapshot = cloudList;
+                    } else {
+                        applyCloudSnapshot(cloudList);
+                    }
+                }
+            }, false).catch(err => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                console.error("Cloud Save Error:", err);
+            });
         }
     }
 
     function addNewEntryObject() {
         const today = new Date().toISOString().split('T')[0];
         return {
+            id: generateRowId(),
             date: '', // Fitting Out Date - make it empty by default
             orderDate: today, // Order Date - default to today
             confirmationDate: '', // Confirmation Date
@@ -450,63 +571,105 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         currentPage = 1; // Always show the newly added rows at the top
+        const newRows = [];
+        for (let i = 0; i < count; i++) {
+            newRows.push(addNewEntryObject());
+        }
 
         if (isFirebaseConnected && dbRef) {
+            activeCloudWrites++;
             dbRef.transaction((currentData) => {
-                let data = currentData || [];
-                const newRows = [];
-                for(let i = 0; i < count; i++) {
-                    newRows.push(addNewEntryObject());
-                }
+                const data = normalizeCloudArray(currentData);
                 return data.concat(newRows);
-            }).catch(err => console.error("Cloud Add Rows Error:", err));
+            }, (error, committed, snapshot) => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                if (error) {
+                    console.error("Cloud Add Rows Error:", error);
+                    return;
+                }
+                if (committed && snapshot && snapshot.val()) {
+                    applyCloudSnapshot(normalizeCloudArray(snapshot.val()));
+                }
+            }, false).catch(err => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                console.error("Cloud Add Rows Error:", err);
+            });
         } else {
-            for (let i = 0; i < count; i++) {
-                tableData.push(addNewEntryObject());
-            }
-            saveToLocalStorage(-1);
+            newRows.forEach(r => {
+                tableData.push(r);
+                pendingOfflineRows.push(r);
+            });
+            saveLocalOnly();
             renderTable();
         }
     }
 
     function deleteRow(item) {
         const index = tableData.indexOf(item);
-        if (index > -1) {
-            if (isFirebaseConnected && dbRef) {
-                dbRef.transaction((currentData) => {
-                    if (currentData && currentData.length > index) {
-                        currentData.splice(index, 1);
+        if (index === -1) return;
+
+        const itemId = item.id || null;
+        const matchOrderNo = item.orderNo || '';
+        const matchDesignNo = item.designNo || '';
+        const matchOrderDate = item.orderDate || '';
+
+        if (isFirebaseConnected && dbRef) {
+            activeCloudWrites++;
+            dbRef.transaction((currentData) => {
+                if (!currentData) return; // Abort safely; never return null
+                const list = normalizeCloudArray(currentData);
+                let targetIdx = -1;
+                if (itemId) {
+                    targetIdx = list.findIndex(r => r && r.id === itemId);
+                } else if (index < list.length) {
+                    const candidate = list[index];
+                    if (candidate && (candidate.orderNo || '') === matchOrderNo && (candidate.designNo || '') === matchDesignNo && (candidate.orderDate || '') === matchOrderDate) {
+                        targetIdx = index;
+                    } else {
+                        targetIdx = list.findIndex(r => r && !r.id && (r.orderNo || '') === matchOrderNo && (r.designNo || '') === matchDesignNo && (r.orderDate || '') === matchOrderDate);
                     }
-                    return currentData;
-                }).catch(err => console.error("Cloud Delete Row Error:", err));
-            } else {
-                tableData.splice(index, 1);
-                saveToLocalStorage(-1);
-                
-                // Adjust pagination if needed
-                const totalPages = Math.ceil(tableData.length / ROWS_PER_PAGE) || 1;
-                if (currentPage > totalPages) {
-                    currentPage = totalPages;
                 }
-                renderTable();
+                if (targetIdx === -1) return; // Already deleted
+                list.splice(targetIdx, 1);
+                if (list.length === 0) {
+                    list.push(addNewEntryObject());
+                }
+                return list;
+            }, (error, committed, snapshot) => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                if (error) {
+                    console.error("Cloud Delete Row Error:", error);
+                    return;
+                }
+                if (committed && snapshot && snapshot.val()) {
+                    applyCloudSnapshot(normalizeCloudArray(snapshot.val()));
+                }
+            }, false).catch(err => {
+                activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                console.error("Cloud Delete Row Error:", err);
+            });
+        } else {
+            tableData.splice(index, 1);
+            if (tableData.length === 0) {
+                tableData.push(addNewEntryObject());
             }
+            saveLocalOnly();
+
+            // Adjust pagination if needed
+            const totalPages = Math.ceil(tableData.length / ROWS_PER_PAGE) || 1;
+            if (currentPage > totalPages) {
+                currentPage = totalPages;
+            }
+            renderTable();
         }
     }
 
     function clearAll() {
         if (confirm("Are you sure you want to clear all data? This cannot be undone.")) {
-            if (isFirebaseConnected && dbRef) {
-                 tableData = [addNewEntryObject()];
-                 saveToLocalStorage(-1);
-                 currentPage = 1;
-                 renderTable();
-            } else {
-                 tableData = [];
-                 tableData.push(addNewEntryObject());
-                 saveToLocalStorage(-1);
-                 currentPage = 1;
-                 renderTable();
-            }
+            tableData = [addNewEntryObject()];
+            currentPage = 1;
+            saveFullCloudOverwrite();
+            renderTable();
             alert("All data cleared.");
         }
     }
@@ -595,6 +758,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
 
                 input.addEventListener('blur', function () {
+                    if (this.type === 'date' && this.value !== (data[field] || '')) {
+                        this.dispatchEvent(new Event('change'));
+                    }
                     this.type = 'text';
                     this.value = formatDateForDisplay(data[field]);
                     if(this.adjustWidth) this.adjustWidth();
@@ -700,6 +866,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (userCell) userCell.textContent = activeUserName;
 
                 // Track History
+                let historyEntry = null;
                 if (oldValue !== newValue) {
                     if (!data.history) data.history = [];
                     const now = new Date();
@@ -715,17 +882,17 @@ document.addEventListener('DOMContentLoaded', () => {
                     };
                     const fieldName = fieldLabels[targetField] || targetField;
                     
-                    data.history.push({
+                    historyEntry = {
                         field: fieldName,
                         oldValue: oldValue,
                         newValue: newValue,
                         user: activeUserName,
                         timestamp: formattedDate
-                    });
+                    };
+                    data.history.push(historyEntry);
                 }
 
-                const index = tableData.indexOf(data);
-                saveToLocalStorage(index); // Auto-save on every keystroke/change, only updating this specific row
+                saveRowFieldToCloud(data, targetField, newValue, oldValue, activeUserName, historyEntry);
             });
         });
 
@@ -789,18 +956,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!tableBody) return;
         tableBody.innerHTML = '';
 
-        // 1. Map data with original Sr. No. (1-based index) and then reverse
-        // This ensures the latest entries are shown first while preserving their true ID
-        let displayData = tableData.map((row, idx) => {
-            row._originalIdx = idx;
-            row._srNo = idx + 1;
-            return row;
-        });
+        // 1. Map data with original Sr. No. (1-based index) without mutating row objects
+        let displayData = tableData.map((row, idx) => ({
+            row,
+            srNo: idx + 1
+        }));
 
         // 2. Apply Search Filter if any
         if (searchQuery) {
             const query = searchQuery.toLowerCase();
-            displayData = displayData.filter(row => {
+            displayData = displayData.filter(({ row }) => {
                 return (
                     (row.orderNo && row.orderNo.toString().toLowerCase().includes(query)) ||
                     (row.designNo && row.designNo.toString().toLowerCase().includes(query)) ||
@@ -830,8 +995,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // 4. Render the current page slice
         for (let i = start; i < end; i++) {
             const item = displayData[i];
-            // Use item._srNo - 1 as the index for createRowElement so the Sr No column is correct
-            const rowElement = createRowElement(item, item._srNo - 1);
+            const rowElement = createRowElement(item.row, item.srNo - 1);
             tableBody.appendChild(rowElement);
         }
 
@@ -906,17 +1070,37 @@ document.addEventListener('DOMContentLoaded', () => {
                 const count = endSr - startIdx;
 
                 if (isFirebaseConnected && dbRef) {
+                    activeCloudWrites++;
                     dbRef.transaction((currentData) => {
-                        if (currentData && currentData.length >= startIdx + count) {
-                            currentData.splice(startIdx, count);
+                        if (!currentData) return; // Abort safely; never return null
+                        const list = normalizeCloudArray(currentData);
+                        if (list.length < startIdx + count) return;
+                        list.splice(startIdx, count);
+                        if (list.length === 0) {
+                            list.push(addNewEntryObject());
                         }
-                        return currentData;
-                    }).catch(err => console.error("Cloud Delete Range Error:", err));
+                        return list;
+                    }, (error, committed, snapshot) => {
+                        activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                        if (error) {
+                            console.error("Cloud Delete Range Error:", error);
+                            return;
+                        }
+                        if (committed && snapshot && snapshot.val()) {
+                            applyCloudSnapshot(normalizeCloudArray(snapshot.val()));
+                        }
+                    }, false).catch(err => {
+                        activeCloudWrites = Math.max(0, activeCloudWrites - 1);
+                        console.error("Cloud Delete Range Error:", err);
+                    });
                     deleteRangeInput.value = '';
                     alert(`Successfully deleted ${count} entries.`);
                 } else {
                     tableData.splice(startIdx, count);
-                    saveToLocalStorage(-1);
+                    if (tableData.length === 0) {
+                        tableData.push(addNewEntryObject());
+                    }
+                    saveLocalOnly();
                     renderTable();
                     deleteRangeInput.value = '';
                     alert(`Successfully deleted ${count} entries.`);
@@ -1000,6 +1184,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const dataTableEl = document.getElementById('dataTable');
     if (dataTableEl) {
+        dataTableEl.addEventListener('focusout', () => {
+            setTimeout(() => {
+                const activeEl = document.activeElement;
+                const isUserInteracting = activeEl && activeEl.closest('#dataTable');
+                if (!isUserInteracting && pendingCloudSnapshot && activeCloudWrites === 0) {
+                    applyCloudSnapshot(pendingCloudSnapshot);
+                }
+            }, 80);
+        });
+
         dataTableEl.addEventListener('keydown', (e) => {
             const target = e.target;
             if (!target || (target.tagName !== 'INPUT' && target.tagName !== 'SELECT')) return;
@@ -1181,8 +1375,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const importedData = JSON.parse(event.target.result);
                 if (Array.isArray(importedData)) {
                     if (confirm(`About to overwrite current data with ${importedData.length} entries from backup.Continue ? `)) {
-                        tableData = importedData;
-                        saveToLocalStorage();
+                        tableData = importedData.map(r => r && typeof r === 'object' ? { id: r.id || generateRowId(), ...cleanRowForStorage(r) } : r);
+                        saveFullCloudOverwrite();
                         renderTable();
                         alert("Data restored successfully!");
                     }
@@ -1220,14 +1414,15 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const importedData = JSON.parse(pasteData);
             if (Array.isArray(importedData)) {
+                const preparedImport = importedData.map(r => r && typeof r === 'object' ? { id: r.id || generateRowId(), ...cleanRowForStorage(r) } : r);
                 if (confirm(`Do you want to completely OVERWRITE current data with ${importedData.length} entries?\n\nClick 'OK' to Overwrite.\nClick 'Cancel' to APPEND them to existing data.`)) {
                     // Overwrite
-                    tableData = importedData;
+                    tableData = preparedImport;
                 } else {
                     // Append
-                    tableData = tableData.concat(importedData);
+                    tableData = tableData.concat(preparedImport);
                 }
-                saveToLocalStorage();
+                saveFullCloudOverwrite();
                 renderTable();
                 copyPasteArea.value = ''; // clear area after success
                 alert("Data imported successfully!");
